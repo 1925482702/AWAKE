@@ -37,7 +37,7 @@ class FrozenShiftTrainer(DetectionTrainer):
         super().__init__(**kwargs)
 
     def _setup_train(self, world_size):
-        """重写 _setup_train，保持已冻结参数的冻结状态"""
+        """重写 _setup_train，保持已冻结参数的冻结状态并同步调度器"""
         # 🔥 self.args.freeze 已在 get_model 中设置，直接调用父类
         super()._setup_train(world_size)
         
@@ -50,6 +50,16 @@ class FrozenShiftTrainer(DetectionTrainer):
         # 重建优化器
         if trainable_params:
             self.optimizer = self.optimizer.__class__(trainable_params, **self.optimizer.defaults)
+        
+        # 🔥 关键：重建 scheduler，确保与新 optimizer 同步
+        # 恢复 scheduler.last_epoch 以保证 warmup 和后续 step() 作用在新 optimizer 上
+        if hasattr(self, 'scheduler') and self.scheduler is not None:
+            last_epoch = self.scheduler.last_epoch if hasattr(self.scheduler, 'last_epoch') else self.epoch - 1
+            lr_lambda = self.scheduler.lr_lambdas if hasattr(self.scheduler, 'lr_lambdas') else None
+            # 重建 scheduler
+            if hasattr(self.scheduler, 'lr_lambdas'):
+                self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda, last_epoch=last_epoch)
+            LOGGER.debug(f"Scheduler 已与新 optimizer 同步 (last_epoch={last_epoch})")
 
     def get_model(self, cfg=None, weights=None, verbose=True):
         """返回 ShiftDetectionModel 并加载冻结的 backbone 权重"""
@@ -75,7 +85,7 @@ class FrozenShiftTrainer(DetectionTrainer):
         return model
 
     def _load_frozen_backbones(self, model):
-        """加载并冻结 backbone 权重"""
+        """加载并冻结 backbone 权重（仅双分支部分，不冻结公共 SPPF 层 25）"""
         print(f"\n🔄 加载冻结 Backbone 权重...")
         print(f"  RGB teacher: {self.rgb_teacher}")
         print(f"  IR teacher: {self.ir_teacher}")
@@ -86,16 +96,18 @@ class FrozenShiftTrainer(DetectionTrainer):
         ir_ckpt = torch.load(self.ir_teacher, map_location='cpu', weights_only=False)
         ir_state = ir_ckpt['model'].state_dict() if 'model' in ir_ckpt else ir_ckpt
 
-        # Teacher -> Student 层映射
-        teacher_to_rgb = {0:3, 1:5, 2:7, 3:9, 4:11, 5:14, 6:16, 7:19, 8:21}
-        teacher_to_ir = {0:4, 1:6, 2:8, 3:10, 4:12, 5:15, 6:17, 7:20, 8:22}
+        # ✅ 正确的 Teacher -> Student 层映射（当前 yolov8m_shift_Fusion.yaml）
+        # Teacher 单分支 yolov8m 的层 -> 双分支学生 RGB/IR 的层
+        teacher_to_rgb = {0:3, 1:5, 2:7, 3:10, 4:12, 5:15, 6:17, 7:20, 8:22}
+        teacher_to_ir  = {0:4, 1:6, 2:8, 3:11, 4:13, 5:16, 6:18, 7:21, 8:23}
+        
+        # ✅ 冻结的双分支 backbone 层索引（仅 P1-P5，不包含公共 SPPF 层 25）
+        self._frozen_layer_indices = [3,4,5,6,7,8,10,11,12,13,15,16,17,18,20,21,22,23]
 
         loaded_count = 0
         frozen_count = 0
+        miss_details = {}  # 记录缺失的层信息
         
-        # 🔥 记录冻结的层索引（传给父类的 freeze 参数）
-        self._frozen_layer_indices = set(teacher_to_rgb.values()) | set(teacher_to_ir.values())
-
         # 🔥 直接遍历模型的参数，加载权重
         for name, param in model.named_parameters():
             parts = name.split('.')
@@ -125,6 +137,14 @@ class FrozenShiftTrainer(DetectionTrainer):
                         if w.shape == param.data.shape:
                             param.data.copy_(w)
                             loaded_count += 1
+                        else:
+                            if t_idx not in miss_details:
+                                miss_details[t_idx] = []
+                            miss_details[t_idx].append(f"RGB L{s_idx}: shape mismatch {w.shape} vs {param.data.shape}")
+                    else:
+                        if t_idx not in miss_details:
+                            miss_details[t_idx] = []
+                        miss_details[t_idx].append(f"RGB L{s_idx}: key not found ({teacher_key})")
                     param.requires_grad = False
                     frozen_count += 1
                     break
@@ -141,13 +161,30 @@ class FrozenShiftTrainer(DetectionTrainer):
                         if w.shape == param.data.shape:
                             param.data.copy_(w)
                             loaded_count += 1
+                        else:
+                            if t_idx not in miss_details:
+                                miss_details[t_idx] = []
+                            miss_details[t_idx].append(f"IR L{s_idx}: shape mismatch {w.shape} vs {param.data.shape}")
+                    else:
+                        if t_idx not in miss_details:
+                            miss_details[t_idx] = []
+                        miss_details[t_idx].append(f"IR L{s_idx}: key not found ({teacher_key})")
                     param.requires_grad = False
                     frozen_count += 1
                     break
 
-        print(f"  ✓ 加载了 {loaded_count} 个 backbone 参数")
+        # 🔥 启动期自检日志
+        print(f"\n  ✓ 加载了 {loaded_count} 个 backbone 参数")
         print(f"  ✓ 冻结了 {frozen_count} 个 backbone 参数")
         print(f"  ✓ 冻结层索引: {sorted(self._frozen_layer_indices)}")
+        
+        if miss_details:
+            print(f"\n  ⚠️  检测到 {len(miss_details)} 个层有缺失:")
+            for t_idx in sorted(miss_details.keys()):
+                for detail in miss_details[t_idx]:
+                    print(f"      {detail}")
+        else:
+            print(f"  ✓ 无缺失或形状不匹配 (双分支 backbone 完整加载)")
 
     def get_validator(self):
         from ultralytics.models import yolo

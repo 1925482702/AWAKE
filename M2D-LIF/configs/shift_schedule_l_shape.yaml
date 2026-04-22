@@ -33,16 +33,16 @@ stages:
 
   - name: "extreme_pressure"
     start_epoch: 100
-    end_epoch: 109
+    end_epoch: 119
     shift_ratio: 0.9
     shift_weight: 1.0
     shift_mask_weight: 0.2
     description: "extreme phase: 90% shift"
 
-  - name: "pure_finetuning"
-    start_epoch: 110
-    end_epoch: 119
-    shift_ratio: 0.0
-    shift_weight: 0.1
-    shift_mask_weight: 0.0
-    description: "pure finetuning: 0% shift"
+  # - name: "pure_finetuning"
+  #   start_epoch: 110
+  #   end_epoch: 119
+  #   shift_ratio: 0.0
+  #   shift_weight: 0.1
+  #   shift_mask_weight: 0.0
+  #   description: "pure finetuning: 0% shift"

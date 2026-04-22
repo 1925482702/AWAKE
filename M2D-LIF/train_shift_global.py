@@ -400,7 +400,7 @@ def parse_args():
                         help='Initial learning rate')
     parser.add_argument('--workers', type=int, default=8,
                         help='Number of dataloader workers')
-    parser.add_argument('--model', type=str, default='./model_yaml/yolov8_shift_v2.yaml',
+    parser.add_argument('--model', type=str, default='./model_yaml/yolov8_shift_Fusion.yaml',
                         help='Path to model config file')
     return parser.parse_args()
 

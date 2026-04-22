@@ -14,7 +14,8 @@ from PIL import Image
 from ultralytics.utils import LOCAL_RANK, NUM_THREADS, TQDM, colorstr, is_dir_writeable
 from ultralytics.utils.ops import resample_segments, segments2boxes
 
-from .augment import Compose, Format, Instances, LetterBox,PairedLetterBox, classify_augmentations, classify_transforms, v8_transforms,v8_Pairedtransforms
+from .augment import (Compose, Format, Instances, LetterBox, PairedLetterBox, classify_augmentations,
+                      classify_transforms, v8_Pairedtransforms, v8_Pairedtransforms_stage2, v8_transforms)
 from .base import BaseDataset
 from .utils import HELP_URL, LOGGER, get_hash, img2label_paths, verify_image, verify_image_label
 
@@ -156,8 +157,10 @@ class YOLODataset(BaseDataset):
         if self.augment:
             hyp.mosaic = hyp.mosaic if self.augment and not self.rect else 0.0
             hyp.mixup = hyp.mixup if self.augment and not self.rect else 0.0
-            # transforms = v8_transforms(self, self.imgsz, hyp)
-            transforms = v8_Pairedtransforms(self, self.imgsz, hyp)
+            if getattr(hyp, 'stage2_mode', False):
+                transforms = v8_Pairedtransforms_stage2(self, self.imgsz, hyp)
+            else:
+                transforms = v8_Pairedtransforms(self, self.imgsz, hyp)
         else:
         # if True:
             # transforms = Compose([LetterBox(new_shape=(self.imgsz, self.imgsz), scaleup=False)])

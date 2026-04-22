@@ -129,5 +129,13 @@ distill_type : False
 shift_weight: 1.0  # (float) shift loss 的权重 λ
 shift_ratio: 0.3  # (float) 被平移物体的比例 (渐进式训练中动态调整)
 shift_mask_weight: 0.2  # (float) 未平移样本（mask=0）的权重
-max_shift_px: 40  # (int) 最大平移量（绝对像素），范围 [8, 40]
-min_shift_px: 8   # (int) 最小平移量（绝对像素）
+max_shift_px: 60  # (int) 最大平移量（绝对像素），范围 [8, 40]
+min_shift_px: 20   # (int) 最小平移量（绝对像素）
+
+# Stage-2 FusionAdd Parameters ----------------------------------------------------------------------------------------
+stage2_mode: False  # (bool) 是否启用 stage-2 专用 paired transforms
+stage2_enable_mask: False  # (bool) stage-2 是否启用非重叠目标遮挡增强
+stage2_use_mask_schedule: False  # (bool) stage-2 是否启用按总 epoch 五等分的 mask 概率调度
+stage2_mask_prob: 0.3  # (float) stage-2 遮挡增强触发概率
+stage2_mask_ratio: 0.3  # (float) stage-2 每个模态被遮挡目标比例
+stage2_mask_padding: 0.05  # (float) stage-2 bbox 遮挡区域的额外 padding 比例

@@ -1944,8 +1944,110 @@ def v8_transforms(dataset, imgsz, hyp, stretch=False):
         ]
     )  # transforms
 
-# import pdb
-# pdb.set_trace()
+class PairedObjectMaskDrop(BaseTransform):
+    """对双模态图像执行非重叠目标遮挡，提升单模态局部缺失鲁棒性。"""
+
+    def __init__(self, prob=0.3, mask_ratio=0.3, bbox_padding_ratio=0.05):
+        super().__init__()
+        self.prob = prob
+        self.mask_ratio = mask_ratio
+        self.bbox_padding_ratio = bbox_padding_ratio
+
+    def apply_image(self, labels):
+        img = labels.get('img')
+        instances = labels.get('instances')
+        if img is None or instances is None:
+            return
+
+        if isinstance(img, torch.Tensor):
+            img = img.cpu().numpy()
+            if img.ndim == 3 and img.shape[0] == 6:
+                img = np.transpose(img, (1, 2, 0))
+
+        if img.ndim != 3 or img.shape[2] < 6 or np.random.random() > self.prob:
+            return
+
+        h, w = img.shape[:2]
+        rgb = img[:, :, :3].copy()
+        ir = img[:, :, 3:6].copy()
+
+        candidate_indices = self._get_candidate_indices(instances)
+        if not candidate_indices:
+            labels['img'] = np.concatenate([rgb, ir], axis=2)
+            return
+
+        rgb_indices, ir_indices = self._sample_non_overlapping_indices(candidate_indices)
+        if rgb_indices:
+            self._mask_targets(rgb, instances, rgb_indices, h, w)
+        if ir_indices:
+            self._mask_targets(ir, instances, ir_indices, h, w)
+
+        labels['img'] = np.concatenate([rgb, ir], axis=2)
+
+    def _get_candidate_indices(self, instances):
+        is_obb = len(instances.segments) > 0 and instances.segments[0].shape[0] == 4
+        total = len(instances.segments) if is_obb else len(instances.bboxes)
+        return list(range(total))
+
+    def _sample_non_overlapping_indices(self, candidate_indices):
+        count = len(candidate_indices)
+        if count == 1:
+            return [candidate_indices[0]], []
+
+        rgb_target_count = self._resolve_mask_count(count)
+        rgb_indices = random.sample(candidate_indices, k=min(rgb_target_count, count)) if rgb_target_count else []
+        remaining = [idx for idx in candidate_indices if idx not in rgb_indices]
+        ir_target_count = self._resolve_mask_count(len(remaining))
+        ir_indices = random.sample(remaining, k=min(ir_target_count, len(remaining))) if ir_target_count else []
+        return rgb_indices, ir_indices
+
+    def _resolve_mask_count(self, available):
+        if available <= 0 or self.mask_ratio <= 0:
+            return 0
+        return max(1, int(round(available * self.mask_ratio)))
+
+    def _mask_targets(self, modal_img, instances, target_indices, h, w):
+        for idx in target_indices:
+            target_mask = self._build_target_mask(instances, idx, h, w)
+            if target_mask is None or not target_mask.any():
+                continue
+            fill_value = self._build_fill_value(modal_img, target_mask)
+            modal_img[target_mask] = fill_value
+
+    def _build_target_mask(self, instances, idx, h, w):
+        if len(instances.segments) > idx and len(instances.segments[idx]) > 0:
+            seg = np.asarray(instances.segments[idx], dtype=np.float32).copy()
+            seg[:, 0] = np.clip(seg[:, 0] * w, 0, w - 1)
+            seg[:, 1] = np.clip(seg[:, 1] * h, 0, h - 1)
+            polygon = seg.astype(np.int32)
+            mask = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(mask, [polygon], 1)
+            return mask.astype(bool)
+
+        cx, cy, bw, bh = instances.bboxes[idx]
+        box_w = max(int(float(bw) * w), 1)
+        box_h = max(int(float(bh) * h), 1)
+        pad_x = max(int(box_w * self.bbox_padding_ratio), 0)
+        pad_y = max(int(box_h * self.bbox_padding_ratio), 0)
+        center_x = int(float(cx) * w)
+        center_y = int(float(cy) * h)
+        x1 = max(0, center_x - box_w // 2 - pad_x)
+        y1 = max(0, center_y - box_h // 2 - pad_y)
+        x2 = min(w, center_x + box_w // 2 + pad_x)
+        y2 = min(h, center_y + box_h // 2 + pad_y)
+        if x2 <= x1 or y2 <= y1:
+            return None
+        mask = np.zeros((h, w), dtype=bool)
+        mask[y1:y2, x1:x2] = True
+        return mask
+
+    def _build_fill_value(self, modal_img, target_mask):
+        background = modal_img[~target_mask]
+        if background.size == 0:
+            return np.zeros((1, 3), dtype=modal_img.dtype)
+        return background.mean(axis=0, keepdims=True).astype(modal_img.dtype)
+
+
 def v8_Pairedtransforms(dataset, imgsz, hyp, stretch=False):
     """Convert images to a size suitable for YOLOv8 training."""
     # ObjectShift 参数
@@ -1985,6 +2087,43 @@ def v8_Pairedtransforms(dataset, imgsz, hyp, stretch=False):
             object_shift,  # 最后执行 ObjectShift
         ]
     )  # transforms
+
+
+def v8_Pairedtransforms_stage2(dataset, imgsz, hyp, stretch=False):
+    """Stage-2 专用 paired transforms：保留基础几何增强，并按开关选择是否增加非重叠目标遮挡。"""
+
+    pre_transform = Compose(
+        [
+            PairedMosaic(dataset, imgsz=imgsz, p=hyp.mosaic),
+            PairedCopyPaste(p=hyp.copy_paste),
+            PairedRandomPerspective(
+                degrees=hyp.degrees,
+                translate=hyp.translate,
+                scale=hyp.scale,
+                shear=hyp.shear,
+                perspective=hyp.perspective,
+                pre_transform=None if stretch else PairedLetterBox(new_shape=(imgsz, imgsz)),
+            ),
+        ]
+    )
+    flip_idx = dataset.data.get('flip_idx', [])
+    transforms = [
+        pre_transform,
+        PairedMixUp(dataset, pre_transform=pre_transform, p=hyp.mixup),
+        PairedAlbumentations(p=1.0),
+        PairedRandomFlip(direction='vertical', p=hyp.flipud),
+        PairedRandomFlip(direction='horizontal', p=hyp.fliplr, flip_idx=flip_idx),
+    ]
+
+    if getattr(hyp, 'stage2_enable_mask', False):
+        transforms.append(
+            PairedObjectMaskDrop(
+                prob=getattr(hyp, 'stage2_mask_prob', 0.3),
+                mask_ratio=getattr(hyp, 'stage2_mask_ratio', 0.3),
+                bbox_padding_ratio=getattr(hyp, 'stage2_mask_padding', 0.05),
+            )
+        )
+    return Compose(transforms)
 
 
 # Classification augmentations -----------------------------------------------------------------------------------------
